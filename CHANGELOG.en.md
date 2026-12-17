@@ -2,6 +2,12 @@
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions match `versionName` in `app/build.gradle.kts`.
 
+## [1.7.8] — 2026-12-17
+
+**Fixed**
+
+- **Status bar stuck on "Reconnecting" after switching from mobile data to WiFi**: during the switch the old network is still up, so the app assumed "network never went away" and ignored the new WiFi's restore callback as a duplicate. The connection bound to the old network was never discarded and had to wait for the 30-second fallback probe. Now, when a network switch is detected, a one-shot 4-second guard force-rebuilds the connection if it is still not connected, and leaves it alone if it already recovered. Incremental / full refresh only fetches messages and does not change connection state, so refreshing did not help — as expected
+
 ## [1.7.7] — 2026-10-13
 
 **Improved**
