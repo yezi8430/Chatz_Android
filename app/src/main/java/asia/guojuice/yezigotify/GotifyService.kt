@@ -114,6 +114,20 @@ class GotifyService : Service() {
     /** 丢网后的主动复查任务（见 [NETWORK_LOST_RECHECK_DELAYS_MS]） */
     private var networkRecheckJob: Job? = null
 
+    /**
+     * 最近一次 onAvailable 收到的网络，用来识别「移动网络 → WiFi」这种换网
+     * （老网络没断，isNetworkAvailable 全程为 true）。信号强弱变化走的是
+     * onCapabilitiesChanged，不会改这个值，所以不会误判成换网。
+     */
+    private var lastAvailableNetwork: Network? = null
+
+    /**
+     * 换网一次性兜底计时器，见 [scheduleNetworkSwitchGuard]。
+     * 只做一次、到点先看状态 —— 刻意不碰 onNetworkMaybeUp 的 wasAvailable 守卫
+     * （那条守卫是防「信号抖动 → 狂轰服务端」的，见 2026-10-03 踩坑记录）。
+     */
+    private var networkSwitchGuardJob: Job? = null
+
     companion object {
         const val BROADCAST_NEW_MESSAGE = "asia.guojuice.yezigotify.NEW_MESSAGE"
         const val ACTION_CLEAR_NOTIFICATIONS = "asia.guojuice.yezigotify.CLEAR_NOTIFICATIONS"
@@ -137,6 +151,14 @@ class GotifyService : Service() {
          * 所以这个值只在"VALIDATED 一直不来"时才真正生效。
          */
         const val NETWORK_RESTORE_FALLBACK_DELAY_MS = 1500L
+
+        /**
+         * 换网兜底等待：检测到新网络（移动→WiFi）后这么久若仍没连上，强制重建一次。
+         *
+         * 比 OkHttp 的 30s ping 快得多，专门治「老网络没断、半死 socket 没人作废、
+         * 状态卡在 RECONNECTING」这种换网死角。只做一次，不会循环。
+         */
+        const val NETWORK_SWITCH_GUARD_DELAY_MS = 4000L
 
         /**
          * 丢网之后「主动复查」的时间点（累计：2s / 5s / 12s / 27s）
@@ -570,6 +592,7 @@ class GotifyService : Service() {
             //    所以这里仍然保留原来那 1.5s 的等待 —— 它是**兜底**：
             //    正常情况下几毫秒后就会收到 VALIDATED，那次会把这个等待取消掉。
             override fun onAvailable(network: Network) {
+                scheduleNetworkSwitchGuard(network)
                 onNetworkMaybeUp(delayMs = NETWORK_RESTORE_FALLBACK_DELAY_MS)
             }
 
@@ -664,6 +687,52 @@ class GotifyService : Service() {
             if (!wasAvailable) manager.onNetworkLost()
 
             AppLog.d(tag, "网络恢复（等待 ${delayMs}ms 后）触发重连，state=$currentState")
+            manager.onNetworkRestored()
+        }
+    }
+
+    /**
+     * 换网（移动数据 → WiFi）的一次性兜底
+     *
+     * ── 要治的病 ────────────────────────────────────────────
+     * 「移动 → WiFi」和「断网 → 恢复」不是一回事：前者老网络一直没断，
+     * `isNetworkAvailable` 全程 true ⇒ [onNetworkMaybeUp] 里 `wasAvailable == true`，
+     * 新网络的恢复回调会被那道守卫当成重复回调忽略（见该方法注释）。
+     * 结果是绑在移动网络出口 IP 上的旧 socket 没人 abandon，变成半死连接，
+     * 状态卡在 RECONNECTING —— 只能等 OkHttp 30s ping 才发现，
+     * 表现就是用户看到的「切到 WiFi 后一直正在重连」。
+     *
+     * ── 为什么用一次性计时器，而不是改那道守卫 ──────────────
+     * 2026-10-03 踩过坑：守卫若改成「state != CONNECTED 就重建」，
+     * onCapabilitiesChanged 在信号强弱/带宽更新时会频繁回调，
+     * 每次都 cancel + 重建，把指数退避打穿 ⇒ 对挂掉的服务端狂轰。
+     * 所以这里**不动守卫**，只在「确实换了张网」时补一次兜底：
+     *   · 触发只看 onAvailable 传来的网络 identity 变了没（信号抖动不会来 onAvailable）
+     *   · 只排一个延迟任务，到点先判状态，连上了就不插手
+     *   · 做完即止，不循环，不打乱指数退避
+     */
+    private fun scheduleNetworkSwitchGuard(network: Network) {
+        val prev = lastAvailableNetwork
+        lastAvailableNetwork = network
+        // 首次回调 / 同一张网反复 available 都不算换网
+        if (prev == null || prev == network) return
+
+        networkSwitchGuardJob?.cancel()
+        networkSwitchGuardJob = serviceScope.launch(Dispatchers.Main) {
+            delay(NETWORK_SWITCH_GUARD_DELAY_MS)
+            // 这 4 秒里正常链路 / ping 已把连接救回来 ⇒ 不插手
+            if (currentState == ConnectionState.CONNECTED) {
+                AppLog.d(tag, "换网兜底：已连接，跳过强制重建")
+                return@launch
+            }
+            // 换网后确实没网了 ⇒ 交给已有的丢网复查链路，别在这里空转重建
+            if (!isNetworkAvailable) {
+                AppLog.d(tag, "换网兜底：当前无网络，交给丢网复查链路")
+                return@launch
+            }
+            // 还没连上：作废旧 socket + 重建一次，把恢复从「等 30s ping」压到 4s
+            AppLog.d(tag, "换网兜底：新网络已来 ${NETWORK_SWITCH_GUARD_DELAY_MS}ms 仍未连接，强制重建一次")
+            manager.onNetworkLost()
             manager.onNetworkRestored()
         }
     }
@@ -1314,6 +1383,7 @@ class GotifyService : Service() {
         isServiceRunning = false
         if (::manager.isInitialized) manager.stopAll()
         serviceJob.cancel()
+        networkSwitchGuardJob?.cancel()
         networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) }
         updateState(ConnectionState.DISCONNECTED)
         pendingWidgetUpdate?.let {

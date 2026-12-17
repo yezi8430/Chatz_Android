@@ -34,3 +34,6 @@ Thumbs.db
 apk/
 INDEX.md
 docs/screenshots/original/
+
+# ===== 工作记忆（本地私有，不进仓库）=====
+.workbuddy/
